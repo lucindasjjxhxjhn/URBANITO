@@ -57,6 +57,41 @@ async function iniciarSistema() {
   const s = new Sistema({ rutaBd: RUTA_BD, carpetaRespaldos: CARPETA_RESPALDOS, fechaFija: process.env.URBANITO_HOY || null })
   await s.iniciar()
   sistema = s
+  recuperarAdministrador(s)
+}
+
+// Recuperación de contraseña del administrador (si se olvidó).
+// En Railway: Variables → agregar RESET_ADMIN_CLAVE con la clave temporal deseada
+// (mínimo 8 caracteres, con letra y número). Opcional: RESET_ADMIN_USUARIO si hay
+// varios administradores. Al arrancar, el servidor aplica la clave, obliga a
+// cambiarla al entrar y desbloquea la cuenta. Luego BORRE la variable.
+function recuperarAdministrador(s) {
+  const clave = process.env.RESET_ADMIN_CLAVE
+  if (!clave) return
+  const seg = require('./electron/servicios/seguridad')
+  const error = seg.validarClaveNueva(clave)
+  if (error) { registrar(`RESET_ADMIN_CLAVE ignorada: ${error}`); console.log(`RESET_ADMIN_CLAVE ignorada: ${error}`); return }
+  const admins = s.bd.todas("SELECT id, usuario FROM usuarios WHERE rol = 'ADMINISTRADOR' ORDER BY id")
+  const pedido = (process.env.RESET_ADMIN_USUARIO || '').trim().toLowerCase()
+  const x = pedido ? admins.find(a => a.usuario.toLowerCase() === pedido) : admins[0]
+  if (!x) {
+    const msg = `No hay administrador${pedido ? ' llamado ' + pedido : ''}. Administradores: ${admins.map(a => a.usuario).join(', ') || '(ninguno)'}`
+    registrar(msg); console.log(msg); return
+  }
+  // evita reaplicar la misma clave en cada reinicio
+  const huella = crypto.createHash('sha256').update(`${x.id}:${clave}`).digest('hex').slice(0, 16)
+  const previa = s.bd.una("SELECT id FROM auditoria WHERE accion = 'RESTABLECER_CLAVE_SERVIDOR' AND detalle = ?", [huella])
+  if (previa) { console.log('RESET_ADMIN_CLAVE ya se aplicó antes; borre la variable en Railway.'); return }
+  const { hash, sal } = seg.cifrarClave(clave)
+  s.bd.transaccion(() => {
+    s.bd.ejecutar(`UPDATE usuarios SET hash = ?, sal = ?, debe_cambiar_clave = 1, intentos_fallidos = 0,
+                   bloqueado_hasta = NULL, activo = 1 WHERE id = ?`, [hash, sal, x.id])
+    s.auditar({ id: x.id, usuario: x.usuario }, 'RESTABLECER_CLAVE_SERVIDOR', 'usuarios', x.id, huella)
+  })
+  try { s.sesiones.cerrarDeUsuario(x.id) } catch (_) { /* sin sesiones */ }
+  s.cargarCatalogos()
+  registrar(`Clave del administrador «${x.usuario}» restablecida desde RESET_ADMIN_CLAVE`)
+  console.log(`URBANITO: clave del administrador «${x.usuario}» restablecida. Entre con la clave temporal y borre la variable RESET_ADMIN_CLAVE.`)
 }
 
 function tokenDe(req) {
